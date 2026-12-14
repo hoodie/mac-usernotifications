@@ -42,10 +42,11 @@ pub(crate) fn register_response_sender(
     request_id: String,
     tx: oneshot::Sender<NotificationResponse>,
 ) {
-    pending()
-        .lock()
-        .expect("pending map poisoned")
-        .insert(request_id, tx);
+    let mut registrations = pending().lock().expect("pending map poisoned");
+    // The response future may already be gone (see `PendingGuard::drop`).
+    if !tx.is_canceled() {
+        registrations.insert(request_id, tx);
+    }
 }
 
 pub(crate) fn deregister_response_sender(request_id: &str) {
@@ -56,6 +57,14 @@ pub(crate) fn deregister_response_sender(request_id: &str) {
     if removed.is_some() {
         log::debug!("deregistered pending sender for {request_id:?}");
     }
+}
+
+#[cfg(test)]
+pub(crate) fn has_response_sender(request_id: &str) -> bool {
+    pending()
+        .lock()
+        .expect("pending map poisoned")
+        .contains_key(request_id)
 }
 
 define_class!(

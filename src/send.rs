@@ -23,20 +23,13 @@ impl PendingGuard {
     fn new(request_id: String, rx: oneshot::Receiver<NotificationResponse>) -> Self {
         Self { request_id, rx }
     }
-
-    /// Consume the guard and return the receiver, skipping deregistration.
-    fn into_receiver(self) -> oneshot::Receiver<NotificationResponse> {
-        let manual = std::mem::ManuallyDrop::new(self);
-        // SAFETY: we are consuming `self` via ManuallyDrop, so Drop won't run.
-        // We move `rx` out of the ManuallyDrop'd value before it is forgotten.
-        unsafe { std::ptr::read(&manual.rx) }
-    }
 }
 
 impl Drop for PendingGuard {
     fn drop(&mut self) {
-        // If the guard is dropped without being consumed (timeout, cancel),
-        // clean up the sender so the PENDING map doesn't leak.
+        // Clean up the sender so the PENDING map doesn't leak. Close the
+        // receiver first, so a sender registered later is skipped.
+        self.rx.close();
         delegate::deregister_response_sender(&self.request_id);
     }
 }
@@ -88,19 +81,26 @@ impl NotificationHandle {
     ///
     /// `UNUserNotificationCenter` has no native TTL; the close is performed
     /// by this crate calling [`close_delivered`] when the timer fires.
-    pub async fn response(self) -> Result<NotificationResponse, Error> {
+    pub async fn response(mut self) -> Result<NotificationResponse, Error> {
         let notification_id = self.notification_id.clone();
-        let receiver = self.guard.into_receiver();
-        let delegate_future = async { receiver.await.map_err(|_| Error::NotificationRejected) };
+        let timeout = self.timeout;
+        let has_actions = self.has_actions;
+        // Keep the guard in this future, so its Drop also runs on timeout or
+        // when the future is dropped.
+        let delegate_future = async {
+            (&mut self.guard.rx)
+                .await
+                .map_err(|_| Error::NotificationRejected)
+        };
 
-        if let Some(duration) = self.timeout {
+        if let Some(duration) = timeout {
             future::or(delegate_future, async move {
                 futures_timer::Delay::new(duration).await;
                 close_delivered(&notification_id).await;
                 Ok(NotificationResponse::timed_out(notification_id))
             })
             .await
-        } else if !self.has_actions {
+        } else if !has_actions {
             // No action buttons → macOS never fires didReceiveNotificationResponse on
             // a silent dismiss. Race the delegate future against a poll loop that
             // resolves as soon as the notification disappears from deliveredNotifications.
@@ -400,4 +400,40 @@ pub async fn send_with_actions(notification: Notification) -> Result<Notificatio
     }
     .response()
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::task::{Context, Waker};
+
+    #[test]
+    fn dropping_the_response_deregisters_the_sender() {
+        let id = "synthetic-response-cancel".to_owned();
+        let (sender, receiver) = oneshot::channel();
+        delegate::register_response_sender(id.clone(), sender);
+        let handle = NotificationHandle {
+            notification_id: id.clone(),
+            guard: PendingGuard::new(id.clone(), receiver),
+            timeout: None,
+            // Skips the branch that polls macOS for delivered notifications.
+            has_actions: true,
+        };
+        let mut response = Box::pin(handle.response());
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(response.as_mut().poll(&mut context).is_pending());
+        assert!(delegate::has_response_sender(&id));
+        drop(response);
+        assert!(!delegate::has_response_sender(&id));
+    }
+
+    #[test]
+    fn late_registration_after_drop_is_skipped() {
+        let id = "synthetic-late-registration".to_owned();
+        let (sender, receiver) = oneshot::channel();
+        drop(PendingGuard::new(id.clone(), receiver));
+        // The worker registers the sender after the response was dropped.
+        delegate::register_response_sender(id.clone(), sender);
+        assert!(!delegate::has_response_sender(&id));
+    }
 }
